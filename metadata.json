@@ -4,10 +4,7 @@
   "version": "2.0.0",
   "entrypoint": "RegexBlacklist",
   "author": "xinput",
+  "type": "user",
   "license": "AGPL-3.0-or-later",
-  "permissions": {
-    "dom_access": false
-  },
-  "compatible": "1.20.0+",
-  "homepage": "https://github.com/yourusername/freshrss-regex-blacklist"
+  "homepage": "https://github.com/xinput/freshrss-regex-blacklist"
 }

@@ -47,13 +47,21 @@
 		result.classList.add('regex-blacklist-no-match');
 	}
 
-	// Persist a running index on the app container itself (rather than a
-	// module-level JS variable) so it survives the container being replaced
-	// wholesale if the settings panel is closed and reopened.
+	// The running index lives on the app container (server-rendered as the
+	// saved rule count) rather than in a module-level JS variable, so a
+	// re-rendered panel starts fresh. It never decreases: deriving it from
+	// the current card count would reuse a saved rule's index after a
+	// Remove, and the duplicate rules[N][...] fields would overwrite it.
 	function nextRuleIndex(app) {
 		var current = parseInt(app.getAttribute('data-next-index') || '', 10);
 		if (isNaN(current)) {
-			current = app.querySelectorAll('.regex-blacklist-rule').length;
+			current = 0;
+			app.querySelectorAll('#regexBlacklistRulesBody .regex-blacklist-rule').forEach(function (card) {
+				var idx = parseInt(card.getAttribute('data-index') || '', 10);
+				if (!isNaN(idx) && idx >= current) {
+					current = idx + 1;
+				}
+			});
 		}
 		app.setAttribute('data-next-index', String(current + 1));
 		return current;

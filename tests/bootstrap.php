@@ -117,6 +117,23 @@ if (!class_exists('Minz_Extension')) {
             return '/ext.php?f=RegexBlacklist/static/' . $filename;
         }
 
+        private ?string $testUserPath = null;
+
+        /** Mirrors the real `final protected` method; points at a per-test temp folder. */
+        protected function getExtensionUserPath(): string {
+            return $this->testUserPath ??= sys_get_temp_dir() . '/regexblacklist-test-' . bin2hex(random_bytes(6));
+        }
+
+        /** Test-only: sets the user data folder. */
+        public function testSetUserPath(string $path): void {
+            $this->testUserPath = $path;
+        }
+
+        /** Test-only: whole user configuration, to assert what the hook did or didn't write. */
+        public function testGetUserConfiguration(): array {
+            return $this->user_configuration;
+        }
+
         /** Test-only: seeds configuration without going through the protected production setter. */
         public function testSetUserConfiguration(string $key, mixed $value): void {
             $this->user_configuration[$key] = $value;
@@ -166,6 +183,10 @@ if (!class_exists('Minz_Request')) {
         public static function _resetTest(): void {
             self::$params = [];
             self::$isPostFlag = false;
+        }
+
+        public static function controllerName(): string {
+            return 'index';
         }
 
         public static function isPost(): bool {

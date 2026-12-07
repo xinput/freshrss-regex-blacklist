@@ -6,8 +6,20 @@ use PHPUnit\Framework\TestCase;
 
 class RegexBlacklistTest extends TestCase {
 
+    private string $userPath = '';
+
+    protected function setUp(): void {
+        $this->userPath = sys_get_temp_dir() . '/regexblacklist-test-' . bin2hex(random_bytes(6));
+    }
+
     protected function tearDown(): void {
         Minz_Request::_resetTest();
+        foreach (glob($this->userPath . '/*') ?: [] as $file) {
+            unlink($file);
+        }
+        if (is_dir($this->userPath)) {
+            rmdir($this->userPath);
+        }
     }
 
     public function testBlocksArticleMatchingEnabledRule(): void {
@@ -185,12 +197,13 @@ class RegexBlacklistTest extends TestCase {
         $extension->filterEntryOnImport($this->createMockEntry('sponsored again', ''));
         $extension->filterEntryOnImport($this->createMockEntry('unrelated', ''));
 
-        $rules = json_decode($extension->getUserConfigurationString('rules') ?? '[]', true);
-        $this->assertSame(2, $rules[0]['blocked_count']);
+        $this->assertSame(['r1' => 2], $this->counts($extension));
     }
 
     public function testHandleConfigureActionSavesRulesAndPreservesBlockedCount(): void {
-        $extension = $this->createMockExtension([$this->rule(id: 'r1', name: 'Old', pattern: 'sponsor', blockedCount: 5)]);
+        $extension = $this->createMockExtension([$this->rule(id: 'r1', name: 'Old', pattern: 'sponsor')]);
+        $extension->filterEntryOnImport($this->createMockEntry('sponsored', ''));
+        $extension->flushPendingBlocks();
 
         Minz_Request::_setTestParams([
             'rules' => [
@@ -203,7 +216,7 @@ class RegexBlacklistTest extends TestCase {
         $rules = json_decode($extension->getUserConfigurationString('rules') ?? '[]', true);
         $this->assertCount(1, $rules);
         $this->assertSame('Renamed', $rules[0]['name']);
-        $this->assertSame(5, $rules[0]['blocked_count'], 'Blocked count should carry over when the rule id is unchanged');
+        $this->assertSame(['r1' => 1], $extension->getBlockedCounts(), 'Blocked count should carry over when the rule id is unchanged');
     }
 
     public function testHandleConfigureActionSkipsBlankPatternRows(): void {
@@ -235,14 +248,13 @@ class RegexBlacklistTest extends TestCase {
         $extension->filterEntryOnImport($entry);
         $extension->filterEntryOnImport($entry);
 
-        $rules = json_decode($extension->getUserConfigurationString('rules') ?? '[]', true);
-        $log = json_decode($extension->getUserConfigurationString('log') ?? '[]', true);
-        $this->assertSame(1, $rules[0]['blocked_count'], 'Re-blocking the same article should only count once');
+        $log = $this->log($extension);
+        $this->assertSame(['r1' => 1], $extension->getBlockedCounts(), 'Re-blocking the same article should only count once');
         $this->assertCount(1, $log, 'Re-blocking the same article should only log once');
     }
 
     public function testDifferentArticlesWithSameTitleButDifferentGuidBothCount(): void {
-        $extension = $this->createMockExtension([$this->rule(pattern: 'sponsor')]);
+        $extension = $this->createMockExtension([$this->rule(id: 'r1', pattern: 'sponsor')]);
 
         $entryA = $this->createMockEntry('Sponsored Content', '');
         $entryA->_guid('guid-a');
@@ -252,12 +264,11 @@ class RegexBlacklistTest extends TestCase {
         $extension->filterEntryOnImport($entryA);
         $extension->filterEntryOnImport($entryB);
 
-        $rules = json_decode($extension->getUserConfigurationString('rules') ?? '[]', true);
-        $this->assertSame(2, $rules[0]['blocked_count']);
+        $this->assertSame(['r1' => 2], $this->counts($extension));
     }
 
     public function testSameGuidOnDifferentFeedsCountsSeparately(): void {
-        $extension = $this->createMockExtension([$this->rule(pattern: 'sponsor', feedIds: [])]);
+        $extension = $this->createMockExtension([$this->rule(id: 'r1', pattern: 'sponsor', feedIds: [])]);
 
         $entryFeed1 = $this->createMockEntry('sponsored post', '', '', 1);
         $entryFeed1->_guid('shared-guid');
@@ -267,8 +278,7 @@ class RegexBlacklistTest extends TestCase {
         $extension->filterEntryOnImport($entryFeed1);
         $extension->filterEntryOnImport($entryFeed2);
 
-        $rules = json_decode($extension->getUserConfigurationString('rules') ?? '[]', true);
-        $this->assertSame(2, $rules[0]['blocked_count'], 'Same guid on different feeds should not be treated as a dupe');
+        $this->assertSame(['r1' => 2], $this->counts($extension), 'Same guid on different feeds should not be treated as a dupe');
     }
 
     public function testBlockedEntryIsRecordedInLog(): void {
@@ -279,7 +289,7 @@ class RegexBlacklistTest extends TestCase {
 
         $extension->filterEntryOnImport($entry);
 
-        $log = json_decode($extension->getUserConfigurationString('log') ?? '[]', true);
+        $log = $this->log($extension);
         $this->assertCount(1, $log);
         $this->assertSame('r1', $log[0]['rule_id']);
         $this->assertSame('Sponsor rule', $log[0]['rule_name']);
@@ -295,7 +305,7 @@ class RegexBlacklistTest extends TestCase {
 
         $extension->filterEntryOnImport($this->createMockEntry('Regular Tech News', ''));
 
-        $log = json_decode($extension->getUserConfigurationString('log') ?? '[]', true);
+        $log = $this->log($extension);
         $this->assertSame([], $log);
     }
 
@@ -306,23 +316,25 @@ class RegexBlacklistTest extends TestCase {
             $extension->filterEntryOnImport($this->createMockEntry('sponsored #' . $i, ''));
         }
 
-        $log = json_decode($extension->getUserConfigurationString('log') ?? '[]', true);
+        $log = $this->log($extension);
         $this->assertCount(200, $log, 'Log should be capped at MAX_LOG_ENTRIES');
         $this->assertSame('sponsored #204', $log[0]['title'], 'Newest blocked article should be first');
     }
 
     public function testClearLogRemovesAllEntriesWithoutTouchingRules(): void {
-        $extension = $this->createMockExtension([$this->rule(id: 'r1', name: 'Keep me', pattern: 'sponsor', blockedCount: 3)]);
+        $extension = $this->createMockExtension([$this->rule(id: 'r1', name: 'Keep me', pattern: 'sponsor')]);
         $extension->filterEntryOnImport($this->createMockEntry('sponsored', ''));
+        $extension->flushPendingBlocks();
 
         Minz_Request::_setTestParams(['clear_log' => '1']);
         $extension->handleConfigureAction();
 
-        $log = json_decode($extension->getUserConfigurationString('log') ?? '[]', true);
+        $log = $this->log($extension);
         $rules = json_decode($extension->getUserConfigurationString('rules') ?? '[]', true);
         $this->assertSame([], $log);
         $this->assertCount(1, $rules, 'Rules should be untouched by a clear-log submission');
         $this->assertSame('Keep me', $rules[0]['name']);
+        $this->assertSame(['r1' => 1], $extension->getBlockedCounts(), 'Clearing the log should keep counts');
     }
 
     public function testHandleConfigureActionParsesCommaSeparatedFeedIds(): void {
@@ -338,6 +350,127 @@ class RegexBlacklistTest extends TestCase {
 
         $rules = json_decode($extension->getUserConfigurationString('rules') ?? '[]', true);
         $this->assertSame([5, 12, 7], $rules[0]['feed_ids']);
+    }
+
+    public function testMultibyteTitleCutAtLimitStillLogged(): void {
+        $extension = $this->createMockExtension([$this->rule(pattern: 'sponsor')]);
+
+        // 9 ASCII bytes + 200 × 'ü' (2 bytes each): byte 300 falls in the middle of a character.
+        $title = 'sponsor a' . str_repeat('ü', 200);
+        $extension->filterEntryOnImport($this->createMockEntry($title, ''));
+
+        $log = $this->log($extension);
+        $this->assertCount(1, $log, 'A title cut mid-character must not wipe the log');
+        $this->assertSame(1, preg_match('//u', $log[0]['title']), 'Logged title must be valid UTF-8');
+        $this->assertStringEndsWith('…', $log[0]['title']);
+    }
+
+    public function testInvalidUtf8InEntryDoesNotBreakState(): void {
+        $extension = $this->createMockExtension([$this->rule(id: 'r1', pattern: 'sponsor')]);
+
+        $extension->filterEntryOnImport($this->createMockEntry("sponsored \xC3", "body \xFF"));
+
+        $this->assertSame(['r1' => 1], $this->counts($extension));
+        $this->assertCount(1, $extension->getLog());
+    }
+
+    public function testPatternContainingTildeMatches(): void {
+        $extension = $this->createMockExtension([$this->rule(pattern: "sponsor~ed\nalready\\~escaped")]);
+
+        $this->assertNull($extension->filterEntryOnImport($this->createMockEntry('sponsor~ed post', '')));
+        $this->assertNull($extension->filterEntryOnImport($this->createMockEntry('already~escaped', '')));
+    }
+
+    public function testUnicodeCaseInsensitiveMatching(): void {
+        $extension = $this->createMockExtension([$this->rule(pattern: 'für')]);
+
+        $this->assertNull($extension->filterEntryOnImport($this->createMockEntry('ANGEBOT FÜR SIE', '')));
+    }
+
+    public function testContentCutMidCharacterStillMatches(): void {
+        $extension = $this->createMockExtension([$this->rule(pattern: 'sponsor', matchField: 'content')]);
+
+        // 'sponsor' + 'ü' × 5000 = 10007 bytes: the 10000-byte cut lands mid-character.
+        $content = 'sponsor' . str_repeat('ü', 5000);
+
+        $this->assertNull($extension->filterEntryOnImport($this->createMockEntry('t', $content)));
+    }
+
+    public function testUnsafeLinkIsNotLogged(): void {
+        $extension = $this->createMockExtension([$this->rule(pattern: 'sponsor')]);
+
+        $entry = $this->createMockEntry('sponsored', '');
+        $entry->_link('javascript:alert(1)');
+        $extension->filterEntryOnImport($entry);
+
+        $this->assertSame('', $this->log($extension)[0]['link']);
+        $this->assertFalse($extension->isSafeLink('javascript:alert(1)'));
+        $this->assertTrue($extension->isSafeLink('https://example.com/a'));
+    }
+
+    public function testImportHookDoesNotWriteUserConfiguration(): void {
+        $extension = $this->createMockExtension([$this->rule(pattern: 'sponsor')]);
+        $before = $extension->testGetUserConfiguration();
+
+        $extension->filterEntryOnImport($this->createMockEntry('sponsored', ''));
+        $extension->flushPendingBlocks();
+
+        $this->assertSame($before, $extension->testGetUserConfiguration(), 'Refresh must not rewrite the user configuration');
+    }
+
+    public function testBlocksAreSharedAcrossInstancesViaStateFile(): void {
+        $rules = [$this->rule(id: 'r1', pattern: 'sponsor')];
+        $first = $this->createMockExtension($rules);
+        $second = $this->createMockExtension($rules);
+
+        $entry = $this->createMockEntry('sponsored', '');
+        $entry->_guid('g1');
+        $first->filterEntryOnImport($entry);
+        $first->flushPendingBlocks();
+        $second->filterEntryOnImport($entry);
+
+        $this->assertSame(['r1' => 1], $this->counts($second), 'An article already recorded by another request is not counted again');
+    }
+
+    public function testLegacyConfigurationIsMigrated(): void {
+        $extension = $this->createMockExtension([$this->rule(id: 'r1', pattern: 'sponsor', blockedCount: 4)]);
+        $extension->testSetUserConfiguration('log', json_encode([['title' => 'old entry', 'rule_id' => 'r1']]));
+        $extension->testSetUserConfiguration('blocked_seen', json_encode(['1|old-guid']));
+
+        $this->assertSame(['r1' => 4], $extension->getBlockedCounts());
+        $this->assertSame('old entry', $extension->getLog()[0]['title']);
+
+        $old = $this->createMockEntry('sponsored', '');
+        $old->_guid('old-guid');
+        $extension->filterEntryOnImport($old);
+        $extension->filterEntryOnImport($this->createMockEntry('sponsored new', ''));
+
+        $this->assertSame(['r1' => 5], $this->counts($extension), 'Legacy seen set should still dedup');
+        $this->assertCount(2, $extension->getLog());
+
+        Minz_Request::_setTestParams([
+            'rules' => [0 => ['id' => 'r1', 'name' => 'n', 'pattern' => 'sponsor', 'match_field' => 'both', 'feed_ids' => '', 'enabled' => '1']],
+        ]);
+        $extension->handleConfigureAction();
+
+        $this->assertNull($extension->getUserConfigurationString('log'));
+        $this->assertNull($extension->getUserConfigurationString('blocked_seen'));
+        $this->assertArrayNotHasKey('blocked_count', json_decode($extension->getUserConfigurationString('rules') ?? '[]', true)[0]);
+        $this->assertSame(['r1' => 5], $extension->getBlockedCounts());
+    }
+
+    public function testCountsOfRemovedRulesArePruned(): void {
+        $extension = $this->createMockExtension([$this->rule(id: 'r1', pattern: 'sponsor'), $this->rule(id: 'r2', pattern: 'advert')]);
+        $extension->filterEntryOnImport($this->createMockEntry('sponsored', ''));
+        $extension->filterEntryOnImport($this->createMockEntry('advert', ''));
+        $extension->flushPendingBlocks();
+
+        Minz_Request::_setTestParams([
+            'rules' => [0 => ['id' => 'r2', 'name' => 'n', 'pattern' => 'advert', 'match_field' => 'both', 'feed_ids' => '', 'enabled' => '1']],
+        ]);
+        $extension->handleConfigureAction();
+
+        $this->assertSame(['r2' => 1], $extension->getBlockedCounts());
     }
 
     /**
@@ -360,8 +493,19 @@ class RegexBlacklistTest extends TestCase {
             'match_field' => $matchField,
             'feed_ids' => $feedIds,
             'enabled' => $enabled,
-            'blocked_count' => $blockedCount,
-        ];
+        ] + ($blockedCount > 0 ? ['blocked_count' => $blockedCount] : []);
+    }
+
+    /** @return array<string,int> */
+    private function counts(RegexBlacklistExtension $extension): array {
+        $extension->flushPendingBlocks();
+        return $extension->getBlockedCounts();
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    private function log(RegexBlacklistExtension $extension): array {
+        $extension->flushPendingBlocks();
+        return $extension->getLog();
     }
 
     private function createMockEntry(string $title, string $content, string $author = '', int $feedId = 1): FreshRSS_Entry {
@@ -378,6 +522,7 @@ class RegexBlacklistTest extends TestCase {
      */
     private function createMockExtension(array $rules): RegexBlacklistExtension {
         $extension = new RegexBlacklistExtension();
+        $extension->testSetUserPath($this->userPath);
         $extension->testSetUserConfiguration('rules', json_encode($rules));
         return $extension;
     }

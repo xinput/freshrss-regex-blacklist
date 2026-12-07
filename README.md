@@ -10,8 +10,13 @@ A FreshRSS extension that prevents articles from being imported based on named r
 - **Per-rule match field** — Title only, Content only, Title + Content, or Author
 - **Built-in regex tester** — paste sample text and see live match/no-match while editing a rule
 - **Per-rule blocked-count** to monitor which rules are actually firing
-- **Case-insensitive matching** by default
+- **Case-insensitive, UTF-8 aware matching** by default (`für` matches `FÜR`)
 - **Fail-safe design** — invalid patterns don't break imports, they're just skipped (with a warning logged)
+
+## Requirements
+
+- FreshRSS **1.29.0** or newer (uses `Minz_HookType` and the typed extension configuration API)
+- PHP 8.1+ with `mbstring`
 
 ## Installation
 
@@ -19,7 +24,7 @@ A FreshRSS extension that prevents articles from being imported based on named r
 
 ```bash
 cd /path/to/freshrss/extensions
-git clone https://github.com/yourusername/freshrss-regex-blacklist.git xExtension-RegexBlacklist
+git clone https://github.com/xinput/freshrss-regex-blacklist.git xExtension-RegexBlacklist
 ```
 
 ### Option 2: Manual Installation

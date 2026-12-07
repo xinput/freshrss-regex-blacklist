@@ -2,7 +2,32 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Blocked counts, the blocked-article log and the dedup set moved out of the
+  user configuration into `state.json` in the extension's user data folder
+  (written once per request under a file lock). Feed refreshes no longer
+  rewrite the user configuration, so saving rules while a refresh runs can't
+  be overwritten, and `config.php` no longer grows with the dedup set.
+  Existing data is migrated automatically; the old `log`/`blocked_seen`
+  keys are removed on the next configuration save.
+- Patterns now match with the `u` modifier (UTF-8 aware case folding).
+- Requires FreshRSS 1.29.0+ (was wrongly declared as 1.20.0+).
+- Assets load only on the extension settings pages.
+
 ### Fixed
+
+- A title cut mid-character at 300 bytes made `json_encode` fail and
+  silently wiped the whole log. Text is now cut on character boundaries and
+  invalid UTF-8 is substituted.
+- Removing a rule, then adding one, could reuse a saved rule's form index,
+  so the new card overwrote (or, if left empty, deleted) that rule on save.
+- A `~` in a pattern (e.g. `sponsor~ed`) broke the regex; it is now escaped.
+- A regex that hits the PCRE backtrack limit is no longer logged as
+  "invalid"; the real PCRE error is logged.
+- Errors (not only exceptions) in the import hook are caught, so a bug can't
+  abort a feed refresh.
+- The log no longer renders non-http(s) article links as clickable links.
 
 - A blocked article inflated its rule's Blocked counter (and the log) on
   every feed refresh, not once — since a blocked entry is never inserted,
