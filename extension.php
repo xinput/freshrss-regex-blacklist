@@ -12,6 +12,14 @@ declare(strict_types=1);
  * specific feeds, or all feeds). The first matching enabled rule blocks
  * the article from import (return null).
  *
+ * Storage: rules live in the user configuration (they only change when the
+ * user saves the configure form). Per-rule blocked counts, the blocked-article
+ * log and the dedup "seen" set live in a separate JSON file in the
+ * extension's user data folder, updated under an exclusive file lock once at
+ * the end of each request. The feed-refresh hook therefore never rewrites the
+ * user configuration: a refresh running in the background can't overwrite
+ * rules the user saved while it was running, and config.php stays small.
+ *
  * @package FreshRSS
  * @subpackage Extensions
  * @license AGPL-3.0-or-later
@@ -19,13 +27,32 @@ declare(strict_types=1);
 final class RegexBlacklistExtension extends Minz_Extension {
 
     private const RULES_KEY = 'rules';
-    private const LOG_KEY = 'log';
-    private const SEEN_KEY = 'blocked_seen';
+    /** Legacy (≤ 2.0.x) user-configuration keys, migrated into STATE_FILE. */
+    private const LEGACY_LOG_KEY = 'log';
+    private const LEGACY_SEEN_KEY = 'blocked_seen';
+    private const STATE_FILE = 'state.json';
     private const MAX_MATCH_LENGTH = 10000;
     private const MAX_LOG_ENTRIES = 200;
     private const MAX_LOG_TITLE_LENGTH = 300;
     private const MAX_SEEN_ENTRIES = 5000;
     private const MATCH_FIELDS = ['title', 'content', 'both', 'author'];
+    private const JSON_FLAGS = JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_UNICODE
+        | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR;
+
+    /**
+     * Blocks detected during this request, not yet written to STATE_FILE.
+     *
+     * @var array<int,array{key:string,rule_id:string,log:array<string,mixed>}>
+     */
+    private array $pendingBlocks = [];
+
+    /** @var array<string,true>|null Dedup keys known as blocked (from STATE_FILE + this request) */
+    private ?array $seenIndex = null;
+
+    /** State file path captured while the user context is known (shutdown may run without it). */
+    private ?string $statePath = null;
+
+    private bool $flushRegistered = false;
 
     /**
      * Initialize the extension
@@ -35,6 +62,12 @@ final class RegexBlacklistExtension extends Minz_Extension {
             Minz_HookType::EntryBeforeInsert,
             [$this, 'filterEntryOnImport']
         );
+
+        // Assets are only needed by the configure panel, which FreshRSS
+        // renders on the extension controller's pages.
+        if (Minz_Request::controllerName() !== 'extension') {
+            return;
+        }
         // async: false — a deferred (non-async) script runs in document order,
         // guaranteed before DOMContentLoaded. With async (the default), the
         // script can finish loading and execute *after* DOMContentLoaded has
@@ -59,25 +92,15 @@ final class RegexBlacklistExtension extends Minz_Extension {
             $rules = $this->getRules();
             $match = $this->findMatchingRule($entry, $rules);
 
-            if ($match !== null) {
-                [$index, $matchedField, $matchedPattern] = $match;
-
-                // FreshRSS retries import of a blocked entry on every feed refresh —
-                // since it's never inserted, there's no dedup record to recognize it
-                // as "already seen" next time. Without this, the same article would
-                // inflate blocked_count/log on every poll instead of counting once.
-                if (!$this->wasAlreadyBlocked($entry)) {
-                    $rules[$index]['blocked_count'] = (int) ($rules[$index]['blocked_count'] ?? 0) + 1;
-                    $this->saveRules($rules);
-                    $this->recordBlockedEntry($entry, $rules[$index], $matchedField, $matchedPattern);
-                }
-
-                return null;
+            if ($match === null) {
+                return $entry;
             }
 
-            return $entry;
+            [$index, $matchedField, $matchedPattern] = $match;
+            $this->queueBlock($entry, $rules[$index], $matchedField, $matchedPattern);
+            return null;
 
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             Minz_Log::error('[RegexBlacklist] Exception during filtering: ' . $e->getMessage());
             return $entry;
         }
@@ -92,11 +115,38 @@ final class RegexBlacklistExtension extends Minz_Extension {
     }
 
     /**
+     * Blocked-article log, most recent first (for configure.phtml).
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    public function getLog(): array {
+        return $this->readState()['log'];
+    }
+
+    /**
+     * Articles blocked per rule id (for configure.phtml).
+     *
+     * @return array<string,int>
+     */
+    public function getBlockedCounts(): array {
+        return $this->readState()['counts'];
+    }
+
+    /**
+     * True if $url is safe to render as a clickable link (http/https only),
+     * so a feed can't plant e.g. a javascript: URL in the log.
+     */
+    public function isSafeLink(string $url): bool {
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+        return $scheme === 'http' || $scheme === 'https';
+    }
+
+    /**
      * Load rules from configuration
      *
      * @return array<int,array<string,mixed>>
      */
-    private function getRules(): array {
+    public function getRules(): array {
         $raw = $this->getUserConfigurationString(self::RULES_KEY) ?? '[]';
         $rules = json_decode($raw, true);
         return is_array($rules) ? array_values($rules) : [];
@@ -106,7 +156,7 @@ final class RegexBlacklistExtension extends Minz_Extension {
      * @param array<int,array<string,mixed>> $rules
      */
     private function saveRules(array $rules): void {
-        $this->setUserConfigurationValue(self::RULES_KEY, json_encode($rules));
+        $this->setUserConfigurationValue(self::RULES_KEY, json_encode($rules, self::JSON_FLAGS));
     }
 
     /**
@@ -152,12 +202,13 @@ final class RegexBlacklistExtension extends Minz_Extension {
         $haystacks = $this->getHaystacks($entry, $matchField);
 
         foreach ($patterns as $pattern) {
-            $regex = '~' . $pattern . '~i';
+            $regex = self::toRegex($pattern);
 
             foreach ($haystacks as $field => $haystack) {
                 $result = @preg_match($regex, $haystack);
                 if ($result === false) {
-                    Minz_Log::warning('[RegexBlacklist] Invalid regex in rule "' . ($rule['name'] ?? '') . '": ' . $pattern);
+                    Minz_Log::warning('[RegexBlacklist] Pattern skipped in rule "' . ($rule['name'] ?? '') . '" ('
+                        . preg_last_error_msg() . '): ' . $pattern);
                     continue 2; // skip this one bad pattern, keep checking the rule's other patterns
                 }
                 if ($result === 1) {
@@ -167,6 +218,16 @@ final class RegexBlacklistExtension extends Minz_Extension {
         }
 
         return null;
+    }
+
+    /**
+     * Wraps a user pattern in delimiters. Any '~' not already escaped is
+     * escaped so it can't end the pattern early (e.g. "sponsor~ed").
+     * Modifiers: i = case-insensitive, u = UTF-8 aware (so "für" matches "FÜR").
+     */
+    private static function toRegex(string $pattern): string {
+        $escaped = preg_replace('/(?<!\\\\)((?:\\\\\\\\)*)~/', '$1\\~', $pattern) ?? $pattern;
+        return '~' . $escaped . '~iu';
     }
 
     /**
@@ -201,23 +262,32 @@ final class RegexBlacklistExtension extends Minz_Extension {
     }
 
     /**
+     * Valid UTF-8 (required by the /u modifier and by json_encode), cut to at
+     * most $maxBytes without splitting a multibyte character.
+     */
+    private static function utf8Clip(string $text, int $maxBytes): string {
+        $text = mb_scrub($text, 'UTF-8');
+        return strlen($text) > $maxBytes ? mb_strcut($text, 0, $maxBytes, 'UTF-8') : $text;
+    }
+
+    /**
      * @return array<string,string> Keyed by the specific field the text came from
      *         ('title'/'content'/'author'), so a match can be attributed precisely
      *         even when the rule's match_field is 'both'.
      */
     private function getHaystacks(FreshRSS_Entry $entry, string $matchField): array {
+        $title = static fn (): string => mb_scrub($entry->title(), 'UTF-8');
+        $content = static fn (): string => self::utf8Clip($entry->content(), self::MAX_MATCH_LENGTH);
+
         switch ($matchField) {
             case 'title':
-                return ['title' => $entry->title()];
+                return ['title' => $title()];
             case 'content':
-                return ['content' => substr($entry->content(), 0, self::MAX_MATCH_LENGTH)];
+                return ['content' => $content()];
             case 'author':
-                return ['author' => $entry->author()];
+                return ['author' => mb_scrub($entry->author(), 'UTF-8')];
             default:
-                return [
-                    'title' => $entry->title(),
-                    'content' => substr($entry->content(), 0, self::MAX_MATCH_LENGTH),
-                ];
+                return ['title' => $title(), 'content' => $content()];
         }
     }
 
@@ -227,99 +297,200 @@ final class RegexBlacklistExtension extends Minz_Extension {
      * guids are only guaranteed unique within a feed.
      */
     private function dedupKey(FreshRSS_Entry $entry): string {
-        $guid = method_exists($entry, 'guid') ? $entry->guid() : '';
+        $guid = $entry->guid();
         if ($guid === '') {
             $guid = $entry->link() . '|' . $entry->title(); // fallback for a feed with no/empty guid
         }
-        return $entry->feedId() . '|' . $guid;
+        return mb_scrub($entry->feedId() . '|' . $guid, 'UTF-8');
     }
 
     /**
-     * @return string[]
-     */
-    private function getSeen(): array {
-        $raw = $this->getUserConfigurationString(self::SEEN_KEY) ?? '[]';
-        $seen = json_decode($raw, true);
-        return is_array($seen) ? array_values($seen) : [];
-    }
-
-    /**
-     * @param string[] $seen
-     */
-    private function saveSeen(array $seen): void {
-        $this->setUserConfigurationValue(self::SEEN_KEY, json_encode($seen));
-    }
-
-    /**
-     * True if this exact article was already counted/logged as blocked before.
-     * Records it as seen (oldest evicted past MAX_SEEN_ENTRIES) as a side effect
-     * of a "no" answer, so a bounded set can't grow forever on a noisy blacklist.
-     */
-    private function wasAlreadyBlocked(FreshRSS_Entry $entry): bool {
-        $key = $this->dedupKey($entry);
-        $seen = $this->getSeen();
-
-        if (in_array($key, $seen, true)) {
-            return true;
-        }
-
-        $seen[] = $key;
-        if (count($seen) > self::MAX_SEEN_ENTRIES) {
-            $seen = array_slice($seen, count($seen) - self::MAX_SEEN_ENTRIES);
-        }
-        $this->saveSeen($seen);
-
-        return false;
-    }
-
-    /**
-     * Loads the blocked-article log (most recent first).
-     *
-     * @return array<int,array<string,mixed>>
-     */
-    private function getLog(): array {
-        $raw = $this->getUserConfigurationString(self::LOG_KEY) ?? '[]';
-        $log = json_decode($raw, true);
-        return is_array($log) ? array_values($log) : [];
-    }
-
-    /**
-     * @param array<int,array<string,mixed>> $log
-     */
-    private function saveLog(array $log): void {
-        $this->setUserConfigurationValue(self::LOG_KEY, json_encode($log));
-    }
-
-    /**
-     * Prepends a blocked-article record to the log, capped at MAX_LOG_ENTRIES
-     * so the config value can't grow unbounded on a noisy blacklist.
+     * Records a block in memory. FreshRSS retries import of a blocked entry on
+     * every feed refresh — since it's never inserted, there's no dedup record
+     * to recognize it as "already seen" next time — so an article already
+     * known as blocked is ignored instead of inflating the count/log again.
      *
      * @param array<string,mixed> $rule
      */
-    private function recordBlockedEntry(FreshRSS_Entry $entry, array $rule, string $matchedField, string $matchedPattern): void {
-        $title = $entry->title();
-        if (strlen($title) > self::MAX_LOG_TITLE_LENGTH) {
-            $title = substr($title, 0, self::MAX_LOG_TITLE_LENGTH) . '…';
+    private function queueBlock(FreshRSS_Entry $entry, array $rule, string $matchedField, string $matchedPattern): void {
+        if ($this->seenIndex === null) {
+            $this->statePath = $this->getExtensionUserPath() . '/' . self::STATE_FILE;
+            $this->seenIndex = array_fill_keys($this->readState()['seen'], true);
         }
 
-        $log = $this->getLog();
-        array_unshift($log, [
-            'time' => time(),
-            'rule_id' => $rule['id'] ?? '',
-            'rule_name' => $rule['name'] ?? '',
-            'feed_id' => $entry->feedId(),
-            'title' => $title,
-            'author' => $entry->author(),
-            'link' => method_exists($entry, 'link') ? $entry->link() : '',
-            'matched_field' => $matchedField,
-            'matched_pattern' => $matchedPattern,
+        $key = $this->dedupKey($entry);
+        if (isset($this->seenIndex[$key])) {
+            return;
+        }
+        $this->seenIndex[$key] = true;
+
+        $link = $entry->link();
+        $this->pendingBlocks[] = [
+            'key' => $key,
+            'rule_id' => (string) ($rule['id'] ?? ''),
+            'log' => [
+                'time' => time(),
+                'rule_id' => (string) ($rule['id'] ?? ''),
+                'rule_name' => (string) ($rule['name'] ?? ''),
+                'feed_id' => $entry->feedId(),
+                'title' => $this->clipTitle($entry->title()),
+                'author' => self::utf8Clip($entry->author(), self::MAX_LOG_TITLE_LENGTH),
+                'link' => $this->isSafeLink($link) ? $link : '',
+                'matched_field' => $matchedField,
+                'matched_pattern' => $matchedPattern,
+            ],
+        ];
+
+        if (!$this->flushRegistered) {
+            $this->flushRegistered = true;
+            register_shutdown_function([$this, 'flushPendingBlocks']);
+        }
+    }
+
+    private function clipTitle(string $title): string {
+        $clipped = self::utf8Clip($title, self::MAX_LOG_TITLE_LENGTH);
+        return $clipped === mb_scrub($title, 'UTF-8') ? $clipped : $clipped . '…';
+    }
+
+    /**
+     * Writes this request's blocks to STATE_FILE in one locked
+     * read-modify-write. Registered as a shutdown function; public so tests
+     * (and callers that can't wait for shutdown) can flush explicitly.
+     */
+    public function flushPendingBlocks(): void {
+        if ($this->pendingBlocks === []) {
+            return;
+        }
+        $pending = $this->pendingBlocks;
+        $this->pendingBlocks = [];
+
+        try {
+            $this->updateState(static function (array $state) use ($pending): array {
+                $seen = array_fill_keys($state['seen'], true);
+                foreach ($pending as $block) {
+                    if (isset($seen[$block['key']])) {
+                        continue; // a concurrent refresh already recorded it
+                    }
+                    $seen[$block['key']] = true;
+                    $state['seen'][] = $block['key'];
+                    $state['counts'][$block['rule_id']] = ($state['counts'][$block['rule_id']] ?? 0) + 1;
+                    array_unshift($state['log'], $block['log']);
+                }
+                return $state;
+            });
+        } catch (Throwable $e) {
+            Minz_Log::error('[RegexBlacklist] Could not save blocked-article state: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * @return array{counts:array<string,int>,log:array<int,array<string,mixed>>,seen:string[]}
+     */
+    private function readState(): array {
+        $path = $this->statePath ?? ($this->getExtensionUserPath() . '/' . self::STATE_FILE);
+        if (!is_file($path)) {
+            return $this->legacyState();
+        }
+        $handle = @fopen($path, 'rb');
+        if ($handle === false) {
+            return $this->normalizeState([]);
+        }
+        try {
+            flock($handle, LOCK_SH);
+            $raw = stream_get_contents($handle);
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        }
+        return $this->decodeState(is_string($raw) ? $raw : '');
+    }
+
+    /**
+     * Locked read-modify-write of STATE_FILE.
+     *
+     * @param callable(array{counts:array<string,int>,log:array<int,array<string,mixed>>,seen:string[]}):array{counts:array<string,int>,log:array<int,array<string,mixed>>,seen:string[]} $mutate
+     */
+    private function updateState(callable $mutate): void {
+        $path = $this->statePath ?? ($this->getExtensionUserPath() . '/' . self::STATE_FILE);
+        $dir = dirname($path);
+        if (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir)) {
+            throw new RuntimeException('cannot create ' . $dir);
+        }
+
+        $isNew = !is_file($path);
+        $handle = fopen($path, 'c+b');
+        if ($handle === false) {
+            throw new RuntimeException('cannot open ' . $path);
+        }
+        try {
+            if (!flock($handle, LOCK_EX)) {
+                throw new RuntimeException('cannot lock ' . $path);
+            }
+            $raw = stream_get_contents($handle);
+            $raw = is_string($raw) ? $raw : '';
+            // First write after upgrading from ≤ 2.0.x: start from the data
+            // that used to live in the user configuration.
+            $state = ($isNew && trim($raw) === '') ? $this->legacyState() : $this->decodeState($raw);
+
+            $state = $this->normalizeState($mutate($state));
+            $state['log'] = array_slice($state['log'], 0, self::MAX_LOG_ENTRIES);
+            if (count($state['seen']) > self::MAX_SEEN_ENTRIES) {
+                $state['seen'] = array_slice($state['seen'], -self::MAX_SEEN_ENTRIES);
+            }
+
+            $json = json_encode($state, self::JSON_FLAGS);
+            ftruncate($handle, 0);
+            rewind($handle);
+            fwrite($handle, $json);
+            fflush($handle);
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        }
+    }
+
+    /**
+     * @return array{counts:array<string,int>,log:array<int,array<string,mixed>>,seen:string[]}
+     */
+    private function decodeState(string $raw): array {
+        $data = json_decode($raw, true);
+        return $this->normalizeState(is_array($data) ? $data : []);
+    }
+
+    /**
+     * @param array<mixed> $data
+     * @return array{counts:array<string,int>,log:array<int,array<string,mixed>>,seen:string[]}
+     */
+    private function normalizeState(array $data): array {
+        $counts = [];
+        foreach ((array) ($data['counts'] ?? []) as $id => $n) {
+            $counts[(string) $id] = (int) $n;
+        }
+        $log = array_values(array_filter((array) ($data['log'] ?? []), 'is_array'));
+        $seen = array_values(array_map('strval', array_filter((array) ($data['seen'] ?? []), 'is_scalar')));
+        return ['counts' => $counts, 'log' => $log, 'seen' => $seen];
+    }
+
+    /**
+     * State as stored by ≤ 2.0.x: counts inside each rule, log and seen set as
+     * JSON strings in the user configuration.
+     *
+     * @return array{counts:array<string,int>,log:array<int,array<string,mixed>>,seen:string[]}
+     */
+    private function legacyState(): array {
+        $counts = [];
+        foreach ($this->getRules() as $rule) {
+            if (isset($rule['id']) && (int) ($rule['blocked_count'] ?? 0) > 0) {
+                $counts[(string) $rule['id']] = (int) $rule['blocked_count'];
+            }
+        }
+        $log = json_decode($this->getUserConfigurationString(self::LEGACY_LOG_KEY) ?? '[]', true);
+        $seen = json_decode($this->getUserConfigurationString(self::LEGACY_SEEN_KEY) ?? '[]', true);
+        return $this->normalizeState([
+            'counts' => $counts,
+            'log' => is_array($log) ? $log : [],
+            'seen' => is_array($seen) ? $seen : [],
         ]);
-
-        if (count($log) > self::MAX_LOG_ENTRIES) {
-            $log = array_slice($log, 0, self::MAX_LOG_ENTRIES);
-        }
-
-        $this->saveLog($log);
     }
 
     /**
@@ -331,8 +502,15 @@ final class RegexBlacklistExtension extends Minz_Extension {
         }
 
         if (Minz_Request::paramString('clear_log') !== '') {
-            $this->saveLog([]);
-            Minz_Log::notice('[RegexBlacklist] Blocked-article log cleared');
+            try {
+                $this->updateState(static function (array $state): array {
+                    $state['log'] = [];
+                    return $state;
+                });
+                Minz_Log::notice('[RegexBlacklist] Blocked-article log cleared');
+            } catch (Throwable $e) {
+                Minz_Log::error('[RegexBlacklist] Could not clear log: ' . $e->getMessage());
+            }
             return;
         }
 
@@ -373,11 +551,32 @@ final class RegexBlacklistExtension extends Minz_Extension {
                 'match_field' => $matchField,
                 'feed_ids' => $this->parseFeedIdsCsv((string) ($raw['feed_ids'] ?? '')),
                 'enabled' => !empty($raw['enabled']),
-                'blocked_count' => (int) ($existingById[$id]['blocked_count'] ?? 0),
             ];
         }
 
+        // Migrate legacy data into the state file and drop counts of removed rules.
+        // Must run before saveRules(): legacyState() reads blocked_count from the old rules.
+        $keepIds = array_fill_keys(array_column($rules, 'id'), true);
+        $migrated = true;
+        try {
+            $this->updateState(static function (array $state) use ($keepIds): array {
+                $state['counts'] = array_intersect_key($state['counts'], $keepIds);
+                return $state;
+            });
+        } catch (Throwable $e) {
+            $migrated = false; // keep legacy keys so nothing is lost; rules are still saved below
+            Minz_Log::error('[RegexBlacklist] Could not save blocked-article state: ' . $e->getMessage());
+        }
+
         $this->saveRules($rules);
+        if ($migrated) {
+            foreach ([self::LEGACY_LOG_KEY, self::LEGACY_SEEN_KEY] as $legacyKey) {
+                if ($this->getUserConfigurationString($legacyKey) !== null) {
+                    $this->setUserConfigurationValue($legacyKey, null);
+                }
+            }
+        }
+
         Minz_Log::notice('[RegexBlacklist] Configuration updated (' . count($rules) . ' rule(s))');
     }
 }

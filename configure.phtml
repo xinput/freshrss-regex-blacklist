@@ -2,12 +2,8 @@
 	declare(strict_types=1);
 	/** @var RegexBlacklistExtension $this */
 
-	$rulesJson = $this->getUserConfigurationString('rules') ?? '[]';
-	$rules = json_decode($rulesJson, true);
-	if (!is_array($rules)) {
-		$rules = [];
-	}
-	$rules = array_values($rules);
+	$rules = $this->getRules();
+	$blockedCounts = $this->getBlockedCounts();
 
 	$feeds = FreshRSS_Factory::createFeedDao()->listFeeds();
 
@@ -16,12 +12,7 @@
 		$feedNamesById[$feed->id()] = $feed->name();
 	}
 
-	$logJson = $this->getUserConfigurationString('log') ?? '[]';
-	$log = json_decode($logJson, true);
-	if (!is_array($log)) {
-		$log = [];
-	}
-	$log = array_values($log);
+	$log = $this->getLog();
 
 	$matchFieldLabels = ['title' => 'Title', 'content' => 'Content', 'author' => 'Author'];
 
@@ -40,7 +31,7 @@
 	 * @param int|string $index
 	 * @param FreshRSS_Feed[] $feeds
 	 */
-	$renderRuleCard = function (array $rule, $index, array $feeds, bool $collapsed = true): void {
+	$renderRuleCard = function (array $rule, $index, array $feeds, bool $collapsed = true) use ($blockedCounts): void {
 		$matchFieldLabels = ['both' => 'Title + Content', 'title' => 'Title only', 'content' => 'Content only', 'author' => 'Author'];
 
 		$id = htmlspecialchars((string) ($rule['id'] ?? ''), ENT_COMPAT, 'UTF-8');
@@ -49,7 +40,7 @@
 		$matchField = (string) ($rule['match_field'] ?? 'both');
 		$feedIds = array_map('intval', (array) ($rule['feed_ids'] ?? []));
 		$enabled = (bool) ($rule['enabled'] ?? true);
-		$blockedCount = (int) ($rule['blocked_count'] ?? 0);
+		$blockedCount = (int) ($blockedCounts[(string) ($rule['id'] ?? '')] ?? 0);
 		$idxAttr = htmlspecialchars((string) $index, ENT_COMPAT, 'UTF-8');
 
 		$patternLineCount = count(array_filter(array_map('trim', explode("\n", (string) ($rule['pattern'] ?? '')))));
@@ -136,7 +127,7 @@
 		<?php
 	};
 ?>
-<div class="container" id="regexBlacklistApp">
+<div class="container" id="regexBlacklistApp" data-next-index="<?= count($rules) ?>">
 	<h2><?= $this->getName() ?></h2>
 
 	<p><?= $this->getDescription() ?></p>
@@ -213,7 +204,7 @@
 									<td><?= htmlspecialchars($matchFieldLabels[$matchedField] ?? $matchedField, ENT_COMPAT, 'UTF-8') ?></td>
 									<td><code><?= htmlspecialchars((string) ($entry['matched_pattern'] ?? ''), ENT_COMPAT, 'UTF-8') ?></code></td>
 									<td>
-										<?php if ($link !== ''): ?>
+										<?php if ($link !== '' && $this->isSafeLink($link)): ?>
 											<a href="<?= htmlspecialchars($link, ENT_COMPAT, 'UTF-8') ?>" target="_blank" rel="noopener noreferrer"><?= htmlspecialchars($title, ENT_COMPAT, 'UTF-8') ?></a>
 										<?php else: ?>
 											<?= htmlspecialchars($title, ENT_COMPAT, 'UTF-8') ?>
@@ -236,7 +227,7 @@
 
 	<template id="regexBlacklistRowTemplate">
 		<?php $renderRuleCard(
-			['id' => '', 'name' => '', 'pattern' => '', 'match_field' => 'both', 'feed_ids' => [], 'enabled' => true, 'blocked_count' => 0],
+			['id' => '', 'name' => '', 'pattern' => '', 'match_field' => 'both', 'feed_ids' => [], 'enabled' => true],
 			'__INDEX__',
 			$feeds,
 			false
